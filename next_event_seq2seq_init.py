@@ -1,21 +1,25 @@
 """
-Минимальный end-to-end пример: исходные транзакции -> preprocessing ->
-тензоры для Encoder/Decoder -> инициализация Seq2Seq LSTM.
+Next Event Prediction: transaction history -> Seq2Seq LSTM initialization.
+
+Encoder:
+    Последние до 50 транзакций пользователя.
+    Каждая транзакция преобразуется в плотный вектор признаков.
+
+Decoder:
+    Упрощённый autoregressive decoder в стиле Ben Trevett:
+    на каждом шаге получает только предыдущий MCC-токен.
+    Предсказывает один токен на каждый час следующих 7 дней (168 шагов).
+
+Target:
+    168 токенов: MCC транзакции или EMPTY, если в этот час транзакций нет.
+    BOS добавляется в начало только для teacher forcing: [BOS] + 168 target-токенов.
 
 Зависимости:
     pip install pandas numpy torch
-
-Формат:
-    Encoder input: [src_len, batch_size], отдельный тензор на каждый признак.
-    После TransactionEmbedding: [src_len, batch_size, input_dim].
-    Decoder calendar: [trg_len, batch_size], отдельный тензор на признак.
-    Decoder target (для обучения): [trg_len + 1, batch_size],
-        где первая позиция — BOS, далее 24 целевых MCC/EMPTY.
 """
 
 from __future__ import annotations
 
-import math
 from typing import Dict, List, Tuple
 
 import numpy as np
@@ -36,23 +40,18 @@ np.random.seed(SEED)
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 HISTORY_LEN = 50
-PREDICTION_HORIZON = 24
+PREDICTION_HORIZON = 24 * 7  # 168 часовых интервалов
 
+# Специальные токены.
 PAD_ID = 0
 BOS_ID = 1
 EMPTY_ID = 2
 UNK_ID = 3
 
-# MCC-классы: PAD, BOS, EMPTY, UNK и реальные MCC.
+# В реальном проекте словарь MCC строится по train.
 MCC_VALUES = [5411, 5812, 5541, 5999]
 mcc_vocab = {mcc: idx + 4 for idx, mcc in enumerate(MCC_VALUES)}
 mcc_vocab_size = len(mcc_vocab) + 4
-
-# Для календарных признаков используем индексацию с нуля.
-NUM_HOURS = 24
-NUM_DOW = 7
-NUM_DAYS = 31
-NUM_MONTHS = 12
 
 
 # ---------------------------------------------------------------------
@@ -87,10 +86,8 @@ df = pd.DataFrame(data, columns=["user_id", "mcc", "amount", "ts"])
 df["ts"] = pd.to_datetime(df["ts"])
 df = df.sort_values(["user_id", "ts"]).reset_index(drop=True)
 
-# MCC, неизвестные при построении словаря значения попадут в UNK_ID.
 df["mcc_id"] = df["mcc"].map(mcc_vocab).fillna(UNK_ID).astype("int64")
 
-# Интервал от предыдущей транзакции в часах.
 df["delta_to_prev_txn"] = (
     df.groupby("user_id")["ts"]
       .diff()
@@ -98,15 +95,14 @@ df["delta_to_prev_txn"] = (
       .div(3600.0)
 )
 
-# Первый интервал в истории отсутствует. Отдельный флаг не позволяет
-# спутать его с реальным нулевым интервалом.
+# Отдельный индикатор для первой транзакции в истории.
 df["delta_missing"] = df["delta_to_prev_txn"].isna().astype("float32")
 df["delta_to_prev_txn"] = df["delta_to_prev_txn"].fillna(0.0)
 
 df["hour"] = df["ts"].dt.hour.astype("int64")
-df["dow"] = df["ts"].dt.dayofweek.astype("int64")  # Monday=0
-df["day"] = (df["ts"].dt.day - 1).astype("int64")  # 0..30
-df["month"] = (df["ts"].dt.month - 1).astype("int64")  # 0..11
+df["dow"] = df["ts"].dt.dayofweek.astype("int64")
+df["day"] = (df["ts"].dt.day - 1).astype("int64")
+df["month"] = (df["ts"].dt.month - 1).astype("int64")
 
 
 # ---------------------------------------------------------------------
@@ -114,11 +110,11 @@ df["month"] = (df["ts"].dt.month - 1).astype("int64")  # 0..11
 # ---------------------------------------------------------------------
 
 def signed_log1p(x: np.ndarray) -> np.ndarray:
-    """Сохраняет знак, в том числе для возвратов/отрицательных сумм."""
+    """Логарифмирование с сохранением знака, в том числе для возвратов."""
     return np.sign(x) * np.log1p(np.abs(x))
 
 
-# Для реального проекта эти статистики нужно считать только на train.
+# Для реального проекта статистики рассчитываются только на train.
 amount_log = signed_log1p(df["amount"].to_numpy(dtype=np.float32))
 delta_log = np.log1p(df["delta_to_prev_txn"].to_numpy(dtype=np.float32))
 
@@ -135,16 +131,8 @@ df["delta_scaled"] = (delta_log - delta_mean) / delta_std
 # 4. Подготовка Encoder input
 # ---------------------------------------------------------------------
 
-ENCODER_CATEGORICAL_FEATURES = ["mcc_id", "hour", "dow", "day", "month"]
-ENCODER_NUMERIC_FEATURES = ["amount_scaled", "delta_scaled", "delta_missing"]
-
-
 def make_encoder_input(user_df: pd.DataFrame) -> Tuple[Dict[str, torch.Tensor], int]:
-    """
-    Возвращает признаки одной пользовательской истории.
-    Все тензоры одномерные: [seq_len].
-    Берём последние HISTORY_LEN транзакций.
-    """
+    """Признаки одной истории. Каждый тензор имеет форму [seq_len]."""
     user_df = user_df.sort_values("ts").tail(HISTORY_LEN)
 
     features = {
@@ -166,9 +154,8 @@ def collate_encoder_batch(
     user_ids: List[int],
 ) -> Tuple[Dict[str, torch.Tensor], torch.Tensor]:
     """
-    Собирает batch с right-padding.
-    Right-padding + pack_padded_sequence не дают PAD-позициям обновлять LSTM state.
-    Формат тензоров — [seq_len, batch_size].
+    Right-padding и lengths для pack_padded_sequence.
+    Выходные формы: [src_len, batch_size].
     """
     histories = []
     lengths = []
@@ -209,65 +196,12 @@ def collate_encoder_batch(
     return batch, torch.tensor(lengths, dtype=torch.long)
 
 
-# В демонстрации используем по одному примеру на каждого пользователя.
 user_ids = sorted(df["user_id"].unique().tolist())
 src, src_lengths = collate_encoder_batch(user_ids)
 
-# ---------------------------------------------------------------------
-# 5. Подготовка календарных признаков Decoder
-# ---------------------------------------------------------------------
-
-def make_decoder_calendar(
-    user_ids: List[int],
-    horizon: int = PREDICTION_HORIZON,
-) -> Dict[str, torch.Tensor]:
-    """
-    Для каждого пользователя формируем календарь следующих horizon часов.
-    Прогноз начинается с ближайшего следующего полного часа после последней
-    транзакции пользователя.
-
-    Возвращаемые тензоры имеют форму [horizon, batch_size].
-    """
-    calendar_rows = []
-
-    for user_id in user_ids:
-        last_ts = df.loc[df["user_id"] == user_id, "ts"].max()
-        first_forecast_hour = last_ts.ceil("h")
-
-        # Если последняя транзакция ровно в начале часа, начинаем со следующего часа.
-        if first_forecast_hour <= last_ts:
-            first_forecast_hour += pd.Timedelta(hours=1)
-
-        timestamps = pd.date_range(
-            start=first_forecast_hour,
-            periods=horizon,
-            freq="h",
-        )
-
-        calendar_rows.append(
-            {
-                "hour": timestamps.hour.to_numpy(dtype=np.int64),
-                "dow": timestamps.dayofweek.to_numpy(dtype=np.int64),
-                "day": (timestamps.day - 1).to_numpy(dtype=np.int64),
-                "month": (timestamps.month - 1).to_numpy(dtype=np.int64),
-            }
-        )
-
-    calendar = {}
-    for key in ["hour", "dow", "day", "month"]:
-        calendar[key] = torch.tensor(
-            np.stack([row[key] for row in calendar_rows], axis=1),
-            dtype=torch.long,
-        )
-
-    return calendar
-
-
-decoder_calendar = make_decoder_calendar(user_ids)
-
 
 # ---------------------------------------------------------------------
-# 6. Embedding транзакции Encoder
+# 5. Embedding транзакции Encoder
 # ---------------------------------------------------------------------
 
 class TransactionEmbedding(nn.Module):
@@ -283,15 +217,13 @@ class TransactionEmbedding(nn.Module):
     ):
         super().__init__()
 
-        self.mcc_emb = nn.Embedding(
-            mcc_vocab_size, mcc_dim, padding_idx=PAD_ID
-        )
-        self.hour_emb = nn.Embedding(NUM_HOURS, hour_dim)
-        self.dow_emb = nn.Embedding(NUM_DOW, dow_dim)
-        self.day_emb = nn.Embedding(NUM_DAYS, day_dim)
-        self.month_emb = nn.Embedding(NUM_MONTHS, month_dim)
+        self.mcc_emb = nn.Embedding(mcc_vocab_size, mcc_dim, padding_idx=PAD_ID)
+        self.hour_emb = nn.Embedding(24, hour_dim)
+        self.dow_emb = nn.Embedding(7, dow_dim)
+        self.day_emb = nn.Embedding(31, day_dim)
+        self.month_emb = nn.Embedding(12, month_dim)
 
-        # amount, delta, delta_missing — три численных признака.
+        # amount, delta, delta_missing.
         self.numeric_proj = nn.Linear(3, numeric_dim)
 
         self.output_dim = (
@@ -321,7 +253,7 @@ class TransactionEmbedding(nn.Module):
 
 
 # ---------------------------------------------------------------------
-# 7. Encoder
+# 6. Encoder
 # ---------------------------------------------------------------------
 
 class Encoder(nn.Module):
@@ -335,9 +267,6 @@ class Encoder(nn.Module):
         super().__init__()
 
         self.transaction_embedding = transaction_embedding
-        self.hidden_dim = hidden_dim
-        self.n_layers = n_layers
-
         self.rnn = nn.LSTM(
             input_size=transaction_embedding.output_dim,
             hidden_size=hidden_dim,
@@ -350,7 +279,7 @@ class Encoder(nn.Module):
         src: Dict[str, torch.Tensor],
         src_lengths: torch.Tensor,
     ):
-        # [src_len, batch_size, input_dim]
+        # [src_len, batch_size, embedding_dim]
         embedded = self.transaction_embedding(src)
 
         packed = pack_padded_sequence(
@@ -364,66 +293,28 @@ class Encoder(nn.Module):
 
 
 # ---------------------------------------------------------------------
-# 8. Embedding входа Decoder
-# ---------------------------------------------------------------------
-
-class DecoderInputEmbedding(nn.Module):
-    def __init__(
-        self,
-        mcc_vocab_size: int,
-        mcc_dim: int = 16,
-        hour_dim: int = 4,
-        dow_dim: int = 3,
-        day_dim: int = 4,
-        month_dim: int = 3,
-    ):
-        super().__init__()
-
-        self.mcc_emb = nn.Embedding(
-            mcc_vocab_size, mcc_dim, padding_idx=PAD_ID
-        )
-        self.hour_emb = nn.Embedding(NUM_HOURS, hour_dim)
-        self.dow_emb = nn.Embedding(NUM_DOW, dow_dim)
-        self.day_emb = nn.Embedding(NUM_DAYS, day_dim)
-        self.month_emb = nn.Embedding(NUM_MONTHS, month_dim)
-
-        self.output_dim = mcc_dim + hour_dim + dow_dim + day_dim + month_dim
-
-    def forward(
-        self,
-        previous_mcc: torch.Tensor,
-        calendar_step: Dict[str, torch.Tensor],
-    ) -> torch.Tensor:
-        parts = [
-            self.mcc_emb(previous_mcc),
-            self.hour_emb(calendar_step["hour"]),
-            self.dow_emb(calendar_step["dow"]),
-            self.day_emb(calendar_step["day"]),
-            self.month_emb(calendar_step["month"]),
-        ]
-        # [batch_size, decoder_input_dim]
-        return torch.cat(parts, dim=-1).unsqueeze(0)
-
-
-# ---------------------------------------------------------------------
-# 9. Decoder
+# 7. Упрощённый Decoder — только предыдущий MCC-токен
 # ---------------------------------------------------------------------
 
 class Decoder(nn.Module):
     def __init__(
         self,
-        decoder_embedding: DecoderInputEmbedding,
+        output_dim: int,
+        embedding_dim: int,
         hidden_dim: int,
         n_layers: int,
         dropout: float,
-        output_dim: int,
     ):
         super().__init__()
 
-        self.decoder_embedding = decoder_embedding
+        self.embedding = nn.Embedding(
+            output_dim,
+            embedding_dim,
+            padding_idx=PAD_ID,
+        )
 
         self.rnn = nn.LSTM(
-            input_size=decoder_embedding.output_dim,
+            input_size=embedding_dim,
             hidden_size=hidden_dim,
             num_layers=n_layers,
             dropout=dropout if n_layers > 1 else 0.0,
@@ -433,27 +324,37 @@ class Decoder(nn.Module):
 
     def forward(
         self,
-        previous_mcc: torch.Tensor,
-        calendar_step: Dict[str, torch.Tensor],
+        input_mcc: torch.Tensor,
         hidden: torch.Tensor,
         cell: torch.Tensor,
     ):
-        # embedded: [1, batch_size, decoder_input_dim]
-        embedded = self.decoder_embedding(previous_mcc, calendar_step)
+        # input_mcc: [batch_size]
+        # embedded: [1, batch_size, embedding_dim]
+        embedded = self.embedding(input_mcc).unsqueeze(0)
 
         output, (hidden, cell) = self.rnn(embedded, (hidden, cell))
 
-        # logits: [batch_size, mcc_vocab_size]
+        # logits: [batch_size, vocab_size]
         prediction = self.fc_out(output.squeeze(0))
+
+        # PAD и BOS не являются допустимыми target-классами.
+        prediction[:, PAD_ID] = -1e9
+        prediction[:, BOS_ID] = -1e9
+
         return prediction, hidden, cell
 
 
 # ---------------------------------------------------------------------
-# 10. Seq2Seq
+# 8. Seq2Seq
 # ---------------------------------------------------------------------
 
 class Seq2Seq(nn.Module):
-    def __init__(self, encoder: Encoder, decoder: Decoder, device):
+    def __init__(
+        self,
+        encoder: Encoder,
+        decoder: Decoder,
+        device: torch.device,
+    ):
         super().__init__()
 
         self.encoder = encoder
@@ -464,19 +365,19 @@ class Seq2Seq(nn.Module):
         self,
         src: Dict[str, torch.Tensor],
         src_lengths: torch.Tensor,
-        decoder_calendar: Dict[str, torch.Tensor],
         trg: torch.Tensor | None = None,
         teacher_forcing_ratio: float = 0.5,
+        prediction_horizon: int = PREDICTION_HORIZON,
     ):
         """
-        trg при обучении: [horizon + 1, batch_size].
-        trg[0] — BOS, trg[1:] — истинные MCC/EMPTY.
-        Возвращает logits: [horizon, batch_size, mcc_vocab_size].
+        trg при обучении: [prediction_horizon + 1, batch_size].
+        trg[0] — BOS, trg[1:] — 168 истинных часовых токенов.
 
-        Если trg=None, модель работает autoregressive.
+        Без trg модель генерирует prediction_horizon шагов autoregressively.
+        Результат: [prediction_horizon, batch_size, vocab_size].
         """
         batch_size = src["mcc"].shape[1]
-        horizon = decoder_calendar["hour"].shape[0]
+        horizon = prediction_horizon
 
         outputs = torch.zeros(
             horizon,
@@ -489,23 +390,23 @@ class Seq2Seq(nn.Module):
 
         if trg is None:
             input_mcc = torch.full(
-                (batch_size,), BOS_ID, dtype=torch.long, device=self.device
+                (batch_size,),
+                BOS_ID,
+                dtype=torch.long,
+                device=self.device,
             )
         else:
             input_mcc = trg[0]
 
         for t in range(horizon):
-            calendar_step = {
-                key: value[t].to(self.device)
-                for key, value in decoder_calendar.items()
-            }
-
-            prediction, hidden, cell = self.decoder(
-                input_mcc, calendar_step, hidden, cell
-            )
+            prediction, hidden, cell = self.decoder(input_mcc, hidden, cell)
             outputs[t] = prediction
 
-            if trg is not None and np.random.random() < teacher_forcing_ratio:
+            use_teacher_forcing = (
+                trg is not None and torch.rand(1).item() < teacher_forcing_ratio
+            )
+
+            if use_teacher_forcing:
                 input_mcc = trg[t + 1]
             else:
                 input_mcc = prediction.argmax(dim=1)
@@ -514,18 +415,15 @@ class Seq2Seq(nn.Module):
 
 
 # ---------------------------------------------------------------------
-# 11. Инициализация модели
+# 9. Инициализация модели
 # ---------------------------------------------------------------------
 
 HIDDEN_DIM = 128
 N_LAYERS = 2
 DROPOUT = 0.2
+DECODER_EMBEDDING_DIM = 16
 
 transaction_embedding = TransactionEmbedding(
-    mcc_vocab_size=mcc_vocab_size,
-)
-
-decoder_embedding = DecoderInputEmbedding(
     mcc_vocab_size=mcc_vocab_size,
 )
 
@@ -537,11 +435,11 @@ encoder = Encoder(
 )
 
 decoder = Decoder(
-    decoder_embedding=decoder_embedding,
+    output_dim=mcc_vocab_size,
+    embedding_dim=DECODER_EMBEDDING_DIM,
     hidden_dim=HIDDEN_DIM,
     n_layers=N_LAYERS,
     dropout=DROPOUT,
-    output_dim=mcc_vocab_size,
 )
 
 model = Seq2Seq(
@@ -550,67 +448,85 @@ model = Seq2Seq(
     device=DEVICE,
 ).to(DEVICE)
 
-# Переносим входы на устройство модели.
 src = {key: value.to(DEVICE) for key, value in src.items()}
 src_lengths = src_lengths.to(DEVICE)
-decoder_calendar = {
-    key: value.to(DEVICE) for key, value in decoder_calendar.items()
-}
 
 print(f"Device: {DEVICE}")
 print(f"Users in batch: {len(user_ids)}")
-print(f"Encoder sequence shape: {tuple(src['mcc'].shape)}")
+print(f"Encoder MCC shape: {tuple(src['mcc'].shape)}")
 print(f"Encoder lengths: {src_lengths.tolist()}")
 print(
     "Encoder embedded shape:",
     tuple(transaction_embedding(src).shape),
 )
-print(f"Decoder calendar shape: {tuple(decoder_calendar['hour'].shape)}")
+print(f"Prediction horizon: {PREDICTION_HORIZON} hourly steps")
 print(f"Model parameters: {sum(p.numel() for p in model.parameters()):,}")
 
-# Пробный forward без target: autoregressive inference.
-# Ожидаемая форма logits: [24, batch_size, mcc_vocab_size].
+
+# ---------------------------------------------------------------------
+# 10. Пробный forward без target: autoregressive inference
+# ---------------------------------------------------------------------
+
 with torch.no_grad():
     logits = model(
         src=src,
         src_lengths=src_lengths,
-        decoder_calendar=decoder_calendar,
         trg=None,
     )
 
 print(f"Output logits shape: {tuple(logits.shape)}")
+# Ожидается: [168, batch_size, mcc_vocab_size]
 
 
 # ---------------------------------------------------------------------
-# 12. Шаблон target для обучения
+# 11. Формат target для обучения
 # ---------------------------------------------------------------------
-# Для реального обучения нужно агрегировать транзакции по часовым слотам
-# будущего горизонта и получить один MCC-класс на каждый час:
-#   - EMPTY_ID, если в час не было транзакций;
-#   - MCC ID, если в час была одна транзакция или выбран один MCC
-#     по заранее определённому правилу.
+# Для каждого пользователя формируем 168 последовательных часовых слотов.
+# В каждом слоте:
+#   - MCC_ID, если в этом часу была транзакция;
+#   - EMPTY_ID, если транзакций не было.
 #
-# Затем добавить BOS в начало:
+# Пример:
+# target_user_1 = [mcc1_id, mcc2_id, EMPTY_ID, mcc1_id, ..., mcc2_id]
+# target_user_2 = [EMPTY_ID, mcc1_id, EMPTY_ID, mcc1_id, ..., EMPTY_ID]
 #
-# trg = torch.full(
-#     (PREDICTION_HORIZON + 1, batch_size),
-#     EMPTY_ID,
+# Затем добавляем BOS в начало:
+#
+# target = torch.tensor(
+#     [
+#         [BOS_ID, BOS_ID, ...],        # строка 0: стартовый токен
+#         [user1_hour1, user2_hour1, ...],
+#         [user1_hour2, user2_hour2, ...],
+#         ...
+#         [user1_hour168, user2_hour168, ...],
+#     ],
 #     dtype=torch.long,
 #     device=DEVICE,
 # )
-# trg[0, :] = BOS_ID
-# trg[1:, :] = target_mcc_by_hour  # shape [24, batch_size]
+# target.shape == [169, batch_size]
 #
-# Для CrossEntropyLoss:
+# Обучение:
 #
 # criterion = nn.CrossEntropyLoss()
-# outputs = model(src, src_lengths, decoder_calendar, trg, teacher_forcing_ratio=0.5)
-# loss = criterion(
-#     outputs.reshape(-1, mcc_vocab_size),
-#     trg[1:].reshape(-1),
+# optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
+#
+# logits = model(
+#     src=src,
+#     src_lengths=src_lengths,
+#     trg=target,
+#     teacher_forcing_ratio=0.5,
 # )
 #
-# Важно: в этом примере демонстрируется подготовка входа и инициализация
-# архитектуры. Формирование корректного target по будущим транзакциям —
-# отдельный этап датасета; нельзя случайно включить будущие транзакции
-# в encoder history.
+# loss = criterion(
+#     logits.reshape(-1, mcc_vocab_size),
+#     target[1:].reshape(-1),
+# )
+#
+# ВАЖНО:
+# 1. В target ровно 168 часовых позиций; BOS не считается прогнозируемым часом.
+# 2. Если в одном часе несколько транзакций, нужно заранее определить правило
+#    выбора/агрегации MCC. Текущая постановка предполагает один токен на час.
+# 3. Для реального датасета target должен строиться строго из периода после
+#    конца encoder history, без утечки будущих транзакций в encoder.
+# 4. Часовые слоты должны иметь фиксированную временную сетку и одинаковую
+#    договорённость о начале горизонта для всех пользователей.
