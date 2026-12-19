@@ -258,6 +258,62 @@ def history_features(tx, cutoff):
     return result.join(gap_stats, how="left").join(time_stats, how="left")
 
 
+def build_rfm(df, user_col="user_id", date_col="order_date", amount_col="amount",
+              snapshot_date=None, n_bins=5, window_days=None):
+    # Пример использования
+    # rfm = build_rfm(transactions, snapshot_date="2026-12-19", window_days=365)
+    # rfm["segment"] = rfm.apply(assign_segment, axis=1)
+    # print(rfm["segment"].value_counts())
+    df = df.copy()
+    df[date_col] = pd.to_datetime(df[date_col])
+
+    if snapshot_date is None:
+        snapshot_date = df[date_col].max() + pd.Timedelta(days=1)
+    else:
+        snapshot_date = pd.to_datetime(snapshot_date)
+
+    # Только транзакции до снимка (защита от утечки) и в окне
+    df = df[df[date_col] < snapshot_date]
+    if window_days:
+        df = df[df[date_col] >= snapshot_date - pd.Timedelta(days=window_days)]
+
+    rfm = df.groupby(user_col).agg(
+        recency=(date_col, lambda x: (snapshot_date - x.max()).days),
+        frequency=(date_col, "count"),
+        monetary=(amount_col, "sum"),
+    ).reset_index()
+
+    # Дополнительные признаки
+    rfm["avg_check"] = rfm["monetary"] / rfm["frequency"]
+    first = df.groupby(user_col)[date_col].min()
+    rfm["tenure"] = rfm[user_col].map((snapshot_date - first).dt.days)
+
+    # Оценки 1..n_bins; recency инвертирована (свежие = выше балл)
+    rfm["R"] = pd.qcut(rfm["recency"].rank(method="first"), n_bins,
+                       labels=range(n_bins, 0, -1)).astype(int)
+    rfm["F"] = pd.qcut(rfm["frequency"].rank(method="first"), n_bins,
+                       labels=range(1, n_bins + 1)).astype(int)
+    rfm["M"] = pd.qcut(rfm["monetary"].rank(method="first"), n_bins,
+                       labels=range(1, n_bins + 1)).astype(int)
+
+    rfm["RFM_score"] = rfm["R"].astype(str) + rfm["F"].astype(str) + rfm["M"].astype(str)
+    rfm["RFM_sum"] = rfm[["R", "F", "M"]].sum(axis=1)
+    return rfm
+
+
+def assign_segment(row):
+    r, f, m = row["R"], row["F"], row["M"]
+    if r >= 4 and f >= 4 and m >= 4: return 1  #"Champions"
+    if r >= 3 and f >= 3:            return 2  #"Loyal"
+    if r >= 4 and f <= 2:            return 3  #"New / Promising"
+    if r <= 2 and f >= 4:            return 4  #"Can't lose / At risk"
+    if r <= 2 and f <= 2:            return 5  #"Lost / Hibernating"
+    return "Need attention"
+
+
+
+
+
 # =========================================================
 # 5. Признаки по MCC
 # =========================================================
@@ -460,6 +516,14 @@ def main():
     train_users, valid_users, test_users = split_users(target)
 
     data = build_features(tx, target, train_users)
+
+    # rfm = build_rfm(data, snapshot_date="2026-12-19", window_days=365)
+    rfm = build_rfm(data, user_col=USER_COL, date_col=last_txn,
+                    amount_col=AMOUNT_COL, snapshot_date=last_txn, 
+                    window_days=365)
+    rfm["segment"] = rfm.apply(assign_segment, axis=1)
+    data.merge(rfm[[USER_COL, 'segment']], how='left', on=USER_COL)
+
     feature_cols = [c for c in data.columns if c not in (USER_COL, TARGET_COL)]
 
     train_df = data[data[USER_COL].isin(train_users)]
